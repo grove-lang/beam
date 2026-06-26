@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 aktty
+// Beam -- package operations
+//
+// Implements build, check, run, test and clean over an already-decoded manifest.
+// Presentation is delegated to `ui:status`; compiler invocation is delegated to
+// `toolchain:gvc`; neither concern is duplicated here.
+
+use std:fs
+use std:process.Command
+use root:core:model.*
+use root:core:error.*
+use root:path:policy.*
+use root:manifest:loader.*
+use root:toolchain:gvc.*
+use root:ui:status.*
+use root:cache:depfile.*
+
+fun compile_cached(
+    source: String,
+    manifest: BeamManifest,
+    profile: BeamProfile,
+    options: BeamOptions,
+    include_dev: Bool,
+    artifact: String,
+) -> Result<I32, BeamError> {
+    match status(manifest, profile, options, include_dev, artifact) {
+        CacheStatus:Fresh() => {
+            line(options, "Fresh", artifact)
+            return Result:Ok(0)
+        },
+        CacheStatus:Stale() => {},
+        CacheStatus:Disabled() => {
+            line(options, "Compiling", artifact)
+        },
+    }
+    match depfile_path(artifact) {
+        Result:Err(_) => {
+            var fallback = configure_compiler_for_source(CompilerAction:Compile(), source, manifest, profile, options, include_dev, Option:Some(artifact))?
+            return run_command(fallback, "gvc compile")
+        },
+        Result:Ok(depfile) => {
+            var command = configure_compiler_for_source_with_depfile(
+                CompilerAction:Compile(), source, manifest, profile, options, include_dev, Option:Some(artifact), depfile,
+            )?
+            var code = run_command(command, "gvc compile")?
+            if code == 0 {
+                publish(manifest, profile, options, include_dev, artifact)
+            }
+            return Result:Ok(code)
+        },
+    }
+}
+
+/// Builds the selected package and returns the compiler exit status.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun run_build(manifest: BeamManifest, options: BeamOptions) -> Result<I32, BeamError> {
+    require_no_positionals(options, "beam build")?
+    var profile = select_profile(manifest, options)?
+    var artifact = artifact_path(manifest, profile, options.artifact, options.output)?
+    ensure_artifact_parent(artifact)?
+    package(options, "Compiling", manifest)
+    var started = begin(options)
+    var source = resolve_root_path(manifest.root, manifest.entry)?
+    var code = compile_cached(source, manifest, profile, options, false, artifact)?
+    if code == 0 {
+        finished(options, profile, started)
+    }
+    return Result:Ok(code)
+}
+
+/// Type-checks the selected package without producing an artifact.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun run_check(manifest: BeamManifest, options: BeamOptions) -> Result<I32, BeamError> {
+    require_no_positionals(options, "beam check")?
+    if options.output.is_some() or options.artifact != ArtifactKind:Executable() {
+        return Result:Err(error("beam check does not produce an artifact"))
+    }
+    var profile = select_profile(manifest, options)?
+    package(options, "Checking", manifest)
+    var started = begin(options)
+    var command = configure_compiler(CompilerAction:Check(), manifest, profile, options, false, Option:None())?
+    var code = run_command(command, "gvc check")?
+    if code == 0 {
+        finished(options, profile, started)
+    }
+    return Result:Ok(code)
+}
+
+/// Builds then executes the selected package.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun run_package(manifest: BeamManifest, options: BeamOptions) -> Result<I32, BeamError> {
+    require_no_positionals(options, "beam run")?
+    if options.artifact != ArtifactKind:Executable() {
+        return Result:Err(error("beam run only supports executable artifacts"))
+    }
+    var profile = select_profile(manifest, options)?
+    var artifact = artifact_path(manifest, profile, options.artifact, options.output)?
+    ensure_artifact_parent(artifact)?
+    package(options, "Compiling", manifest)
+    var started = begin(options)
+    var source = resolve_root_path(manifest.root, manifest.entry)?
+    var code = compile_cached(source, manifest, profile, options, false, artifact)?
+    if code != 0 {
+        return Result:Ok(code)
+    }
+    finished(options, profile, started)
+    line(options, "Running", artifact)
+    var program = Command:from_string(artifact)
+    for index in 0..options.run_args.len() {
+        command_add(program, options.run_args.at(index))?
+    }
+    match program.current_dir(manifest.root.str()) {
+        Result:Ok() => {},
+        Result:Err(_) => { return Result:Err(error("cannot set package run directory")) },
+    }
+    return run_command(program, "package executable")
+}
+
+/// Constructs an isolated executable path for one test source.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun test_output_path(manifest: BeamManifest, profile: BeamProfile, index: USize) -> Result<String, BeamError> {
+    var target_root = resolve_root_path(manifest.root, manifest.target_dir)?
+    var profile_root = path_join(target_root, profile.name)?
+    var tests_root = path_join(profile_root, String:from(".beam-tests"))?
+    match fs:mkdir_all(tests_root) {
+        Result:Ok() => {},
+        Result:Err(message) => { return Result:Err(join_error("cannot create test output directory: ", message)) },
+    }
+    var name = String:from("test-")
+    match name.push_str((index as I64).to_string()) {
+        Result:Ok() => {},
+        Result:Err(message) => { return Result:Err(join_error("cannot make test artifact name: ", message)) },
+    }
+    return path_join(tests_root, name)
+}
+
+/// Checks whether a source file declares an executable entrypoint.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun source_has_main(path_value: String) -> Bool {
+    match fs:read_to_string(path_value) {
+        Result:Ok(text) => { return text.contains(String:from("fun main")) },
+        Result:Err(_) => { return false },
+    }
+}
+
+/// Discovers, compiles and runs Grove test entrypoints under `tests/`.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun run_tests(manifest: BeamManifest, options: BeamOptions) -> Result<I32, BeamError> {
+    require_no_positionals(options, "beam test")?
+    if options.artifact != ArtifactKind:Executable() {
+        return Result:Err(error("beam test only supports executable artifacts"))
+    }
+    var profile = select_profile(manifest, options)?
+    var tests_root = path_join(manifest.root, String:from("tests"))?
+    if not fs:exists(tests_root) {
+        line(options, "Testing", String:from("no test files found"))
+        return Result:Ok(0)
+    }
+    var files = Vec<String>:new()
+    match fs:collect_files(tests_root, String:from("gv")) {
+        Result:Ok(items) => { files = items },
+        Result:Err(message) => { return Result:Err(join_error("cannot discover tests: ", message)) },
+    }
+    if files.is_empty() {
+        line(options, "Testing", String:from("no test files found"))
+        return Result:Ok(0)
+    }
+    package(options, "Testing", manifest)
+    var started = begin(options)
+    var summary = TestSummary { passed: 0, failed: 0, skipped: 0 }
+    for index in 0..files.len() {
+        var test_file = files.at(index)
+        if not source_has_main(test_file) {
+            line(options, "Skipping", test_file)
+            summary.skipped += 1
+            continue
+        }
+        line(options, "Compiling", test_file)
+        var output = test_output_path(manifest, profile, index)?
+        var compile_code = compile_cached(test_file, manifest, profile, options, true, output)?
+        if compile_code != 0 {
+            summary.failed += 1
+            continue
+        }
+        line(options, "Running", output)
+        var program = Command:from_string(output)
+        match program.current_dir(manifest.root.str()) {
+            Result:Ok() => {},
+            Result:Err(_) => { return Result:Err(error("cannot set test run directory")) },
+        }
+        var run_code = run_command(program, "test executable")?
+        if run_code == 0 { summary.passed += 1 } else { summary.failed += 1 }
+    }
+    test_summary(options, summary)
+    if summary.failed != 0 { return Result:Ok(1) }
+    finished(options, profile, started)
+    return Result:Ok(0)
+}
+
+/// Removes the configured artifact directory for the selected package.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun run_clean(manifest: BeamManifest, options: BeamOptions) -> Result<I32, BeamError> {
+    require_no_positionals(options, "beam clean")?
+    var target = resolve_root_path(manifest.root, manifest.target_dir)?
+    if not fs:exists(target) {
+        line(options, "Cleaning", String:from("nothing to remove"))
+        return Result:Ok(0)
+    }
+    line(options, "Cleaning", target)
+    match fs:remove_tree(target) {
+        Result:Ok() => {
+            line(options, "Removed", String:from("build artifacts"))
+            return Result:Ok(0)
+        },
+        Result:Err(message) => { return Result:Err(join_error("cannot remove build artifacts: ", message)) },
+    }
+}

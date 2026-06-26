@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 aktty
+// Beam -- command-line parsing and dispatch
+//
+// Owns user-facing syntax, help text and command routing. It validates command
+// shapes before invoking the manifest or command layers, so those layers receive
+// one coherent `BeamOptions` value.
+
+use std:env
+use root:core:model.*
+use root:core:error.*
+use root:manifest:loader.*
+use root:commands:package.*
+use root:commands:scaffold.*
+use root:ui:status.*
+
+/// Runs the Beam command-line program. Kept separate from the entry module so
+/// the CLI can be analyzed and tested as an ordinary importable module.
+@[warn(unused)]
+/// Runs Beam from process arguments and returns the intended process status.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun run() -> I32 {
+    match parse_options() {
+        Result:Err(value) => { print_error(value, false); return 2 },
+        Result:Ok(options) => {
+            match dispatch(options) {
+                Result:Ok(code) => { return code },
+                Result:Err(value) => { print_error(value, options.no_color); return 2 },
+            }
+        },
+    }
+}
+
+@[warn(unused)]
+/// Prints the command-line reference without reading a manifest.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun print_help() -> () {
+    println("Beam {}", BEAM_VERSION)
+    println("")
+    println("usage:")
+    println("  beam <command> [options]")
+    println("")
+    println("commands:")
+    println("  build                 build the package")
+    println("  run [-- args]         build and run the package")
+    println("  check                 type-check the package")
+    println("  test                  build and run tests/")
+    println("  clean                 remove the configured target directory")
+    println("  new <name> [dir]      create a package")
+    println("  init [dir]            create Beam.toml in a directory")
+    println("  help [manifest]       show help")
+    println("")
+    println("build options:")
+    println("  --manifest-path <path>  select a Beam.toml explicitly")
+    println("  --profile <debug|release>, --debug, --release, --opt-level <0..3>")
+    println("  --target <triple>, -o <path>, -c, --emit <exe|obj|llvm-ir>")
+    println("  --toolchain <dir>, --core-manifest <path>, -I <dir>")
+    println("  --link-arg <arg>, -shared, -l..., -L..., --Werror, --no-color, -v")
+    println("  --silent, --quiet, -q     suppress Beam status output (errors still print)")
+    println("  build cache: gvc-resolved .d dependencies, content-keyed and automatic")
+}
+
+/// Prints the compact `Beam.toml` schema reference.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun print_manifest_help() -> () {
+    println("Beam.toml")
+    println("")
+    println("[package] name and version are required.")
+    println("Defaults: entry src/main.gv, target-dir build, profile debug.")
+    println("[build] overrides entry, target-dir, target and profile when needed.")
+    println("[profile.debug] and [profile.release] accept opt-level, debug and warnings-as-errors.")
+    println("[dependencies] and [dev-dependencies] accept local paths:")
+    println("  name = \"../name\"")
+    println("  name = {{ path = \"../name\" }}")
+    println("Dependencies are loaded as source import roots; Beam does not call a registry,")
+    println("a shell, or reimplement compiler/module resolution.")
+}
+
+/// Parses a user-facing artifact kind accepted by `--emit`.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun parse_emit(value: String) -> Result<ArtifactKind, BeamError> {
+    if value.equals(String:from("exe")) { return Result:Ok(ArtifactKind:Executable()) }
+    if value.equals(String:from("obj")) { return Result:Ok(ArtifactKind:Object()) }
+    if value.equals(String:from("llvm-ir")) { return Result:Ok(ArtifactKind:LlvmIr()) }
+    return Result:Err(error("--emit expects exe, obj or llvm-ir"))
+}
+
+/// Parses and bounds-checks an explicit optimization level.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun parse_opt_level(value: String) -> Result<I64, BeamError> {
+    match value.parse_i64() {
+        Result:Err(_) => { return Result:Err(error("--opt-level expects 0, 1, 2 or 3")) },
+        Result:Ok(level) => {
+            if level < 0 or level > 3 {
+                return Result:Err(error("--opt-level expects 0, 1, 2 or 3"))
+            }
+            return Result:Ok(level)
+        },
+    }
+}
+
+/// Records one raw compiler argument for later typed forwarding.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun push_compiler_argument(&options: BeamOptions, value: String) -> Result<(), BeamError> {
+    match options.compiler_args.push(value) {
+        Result:Ok() => { return Result:Ok() },
+        Result:Err(message) => { return Result:Err(join_error("cannot store compiler argument: ", message)) },
+    }
+}
+
+/// Records one program argument following `beam run --`.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun push_run_argument(&options: BeamOptions, value: String) -> Result<(), BeamError> {
+    match options.run_args.push(value) {
+        Result:Ok() => { return Result:Ok() },
+        Result:Err(message) => { return Result:Err(join_error("cannot store run argument: ", message)) },
+    }
+}
+
+/// Records a positional argument for the selected command.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun push_positional(&options: BeamOptions, value: String) -> Result<(), BeamError> {
+    match options.positionals.push(value) {
+        Result:Ok() => { return Result:Ok() },
+        Result:Err(message) => { return Result:Err(join_error("cannot store positional argument: ", message)) },
+    }
+}
+
+/// Creates a fully initialized option record for one command.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun default_options(command: BeamCommand) -> BeamOptions {
+    return BeamOptions {
+        command: command,
+        manifest_path: Option:None(),
+        profile: Option:None(),
+        opt_level: Option:None(),
+        target: Option:None(),
+        output: Option:None(),
+        artifact: ArtifactKind:Executable(),
+        warnings_as_errors: false,
+        no_color: false,
+        silent: false,
+        verbose: false,
+        positionals: Vec<String>:new(),
+        compiler_args: Vec<String>:new(),
+        run_args: Vec<String>:new(),
+    }
+}
+
+/// Maps a command-line spelling to its semantic command.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun command_from_name(name: String) -> Result<BeamCommand, BeamError> {
+    if name.equals(String:from("build")) { return Result:Ok(BeamCommand:Build()) }
+    if name.equals(String:from("run")) { return Result:Ok(BeamCommand:Run()) }
+    if name.equals(String:from("check")) { return Result:Ok(BeamCommand:Check()) }
+    if name.equals(String:from("test")) { return Result:Ok(BeamCommand:Test()) }
+    if name.equals(String:from("clean")) { return Result:Ok(BeamCommand:Clean()) }
+    if name.equals(String:from("new")) { return Result:Ok(BeamCommand:New()) }
+    if name.equals(String:from("init")) { return Result:Ok(BeamCommand:Init()) }
+    if name.equals(String:from("help")) { return Result:Ok(BeamCommand:Help()) }
+    if name.equals(String:from("--help")) or name.equals(String:from("-h")) { return Result:Ok(BeamCommand:Help()) }
+    if name.equals(String:from("--version")) or name.equals(String:from("-V")) or name.equals(String:from("version")) { return Result:Ok(BeamCommand:Version()) }
+    return Result:Err(join_error("unknown command: ", name))
+}
+
+/// Reports whether a command requires a discovered package.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun is_project_command(command: BeamCommand) -> Bool {
+    match command {
+        BeamCommand:Build() => { return true },
+        BeamCommand:Run() => { return true },
+        BeamCommand:Check() => { return true },
+        BeamCommand:Test() => { return true },
+        BeamCommand:Clean() => { return true },
+        _ => { return false },
+    }
+}
+
+/// Parses process arguments into one validated command option record.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun parse_options() -> Result<BeamOptions, BeamError> {
+    var args = Vec<String>:new()
+    match env:args() {
+        Result:Ok(values) => { args = values },
+        Result:Err(_) => { return Result:Err(error("cannot read command-line arguments")) },
+    }
+    if args.len() < 2 {
+        return Result:Ok(default_options(BeamCommand:Help()))
+    }
+    var command = command_from_name(args.at(1))?
+    var options = default_options(command)
+    var index: USize = 2
+    var run_tail = false
+    for _ in 0..args.len() + 1 {
+        if index >= args.len() {
+            return Result:Ok(options)
+        }
+        var value = args.at(index)
+        if run_tail {
+            push_run_argument(options, value)?
+            index += 1
+            continue
+        }
+        if value.equals(String:from("--")) {
+            if command != BeamCommand:Run() {
+                return Result:Err(error("-- is only accepted by beam run"))
+            }
+            run_tail = true
+            index += 1
+            continue
+        }
+        if value.equals(String:from("--manifest-path")) {
+            index += 1
+            if index >= args.len() { return Result:Err(error("--manifest-path needs a path")) }
+            options.manifest_path = Option:Some(args.at(index))
+        } else if value.equals(String:from("--release")) {
+            options.profile = Option:Some(String:from("release"))
+        } else if value.equals(String:from("--debug")) {
+            options.profile = Option:Some(String:from("debug"))
+        } else if value.equals(String:from("--profile")) {
+            index += 1
+            if index >= args.len() { return Result:Err(error("--profile needs debug or release")) }
+            options.profile = Option:Some(args.at(index))
+        } else if value.equals(String:from("--target")) {
+            index += 1
+            if index >= args.len() { return Result:Err(error("--target needs a triple")) }
+            options.target = Option:Some(args.at(index))
+        } else if value.equals(String:from("-o")) or value.equals(String:from("--output")) {
+            index += 1
+            if index >= args.len() { return Result:Err(error("-o needs a path")) }
+            options.output = Option:Some(args.at(index))
+        } else if value.equals(String:from("-c")) {
+            options.artifact = ArtifactKind:Object()
+        } else if value.equals(String:from("--emit-llvm")) or value.equals(String:from("-emit-llvm")) {
+            options.artifact = ArtifactKind:LlvmIr()
+        } else if value.equals(String:from("--emit")) {
+            index += 1
+            if index >= args.len() { return Result:Err(error("--emit needs a kind")) }
+            options.artifact = parse_emit(args.at(index))?
+        } else if value.equals(String:from("--depfile")) {
+            return Result:Err(error("--depfile is managed by Beam's compiler cache"))
+        } else if value.equals(String:from("--opt-level")) {
+            index += 1
+            if index >= args.len() { return Result:Err(error("--opt-level needs a value")) }
+            options.opt_level = Option:Some(parse_opt_level(args.at(index))?)
+        } else if value.equals(String:from("--toolchain")) or value.equals(String:from("--core-manifest")) or
+                  value.equals(String:from("--import")) or value.equals(String:from("-I")) or
+                  value.equals(String:from("--link-arg")) or value.equals(String:from("-cf")) {
+            if not is_project_command(command) { return Result:Err(error("compiler options require build, run, check or test")) }
+            index += 1
+            if index >= args.len() { return Result:Err(join_error(value.bytes(), String:from(" needs a value"))) }
+            push_compiler_argument(options, value)?
+            push_compiler_argument(options, args.at(index))?
+        } else if value.equals(String:from("-shared")) or
+                  (value.starts_with(String:from("-I")) and value.len() > 2) or
+                  (value.starts_with(String:from("-l")) and value.len() > 2) or
+                  (value.starts_with(String:from("-L")) and value.len() > 2) {
+            if not is_project_command(command) { return Result:Err(error("compiler options require build, run, check or test")) }
+            push_compiler_argument(options, value)?
+        } else if value.equals(String:from("--Werror")) {
+            options.warnings_as_errors = true
+        } else if value.equals(String:from("--no-color")) {
+            options.no_color = true
+        } else if value.equals(String:from("--silent")) or value.equals(String:from("--quiet")) or value.equals(String:from("-q")) {
+            options.silent = true
+        } else if value.equals(String:from("-v")) or value.equals(String:from("--verbose")) {
+            options.verbose = true
+        } else if value.starts_with(String:from("-")) and is_project_command(command) {
+            push_compiler_argument(options, value)?
+        } else {
+            push_positional(options, value)?
+        }
+        index += 1
+    }
+    return Result:Err(error("unreachable command-line parser exit"))
+}
+
+@[warn(unused)]
+/// Routes parsed options to help, scaffolding or a package operation.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun dispatch(options: BeamOptions) -> Result<I32, BeamError> {
+    match options.command {
+        BeamCommand:Help() => {
+            if options.positionals.len() != 0 and options.positionals.at(0).equals(String:from("manifest")) { print_manifest_help() }
+            else { print_help() }
+            return Result:Ok(0)
+        },
+        BeamCommand:Version() => { println("Beam {}", BEAM_VERSION); return Result:Ok(0) },
+        BeamCommand:New() => { return handle_new(options) },
+        BeamCommand:Init() => { return handle_init(options) },
+        _ => {},
+    }
+    var manifest = select_manifest(options)?
+    match options.command {
+        BeamCommand:Build() => { return run_build(manifest, options) },
+        BeamCommand:Run() => { return run_package(manifest, options) },
+        BeamCommand:Check() => { return run_check(manifest, options) },
+        BeamCommand:Test() => { return run_tests(manifest, options) },
+        BeamCommand:Clean() => { return run_clean(manifest, options) },
+        _ => { return Result:Err(error("invalid Beam command state")) },
+    }
+}

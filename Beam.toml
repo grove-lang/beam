@@ -1,0 +1,7 @@
+[package]
+name = "beam"
+version = "0.1.0-beta"
+description = "The self-hosted package build tool for Grove"
+authors = ["aktty"]
+license = "Apache-2.0"
+repository = "https://github.com/grove-lang/beam"

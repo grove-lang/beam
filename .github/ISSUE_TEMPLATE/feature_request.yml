@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose a focused Beam capability.
+title: "feature: "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What package workflow is currently awkward or unsafe?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Include CLI or manifest examples where useful.
+    validations:
+      required: true
+  - type: textarea
+    id: boundary
+    attributes:
+      label: Architecture impact
+      description: Explain why this belongs in Beam rather than gvc.
+    validations:
+      required: true

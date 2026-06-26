@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.gv text eol=lf
+*.rb text eol=lf
+bootstrap text eol=lf
+LICENSE text eol=lf

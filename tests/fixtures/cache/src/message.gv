@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 aktty
+
+/// Returns a stable fixture message used to invalidate the depfile cache.
+pub fun text() -> String {
+    return str("cache fixture")
+}

@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 aktty
+// Beam -- typed adapter for the raw Grove compiler
+//
+// This is the only module allowed to construct `gvc` process invocations. Beam
+// owns package policy; `gvc` receives only its explicit direct-compiler actions
+// (`compile` and `check`) plus resolved command-line inputs.
+
+use std:env
+use std:fs
+use std:path
+use std:process.Command
+use root:core:model.*
+use root:core:error.*
+use root:path:policy.*
+use root:manifest:loader.*
+
+/// Computes the output path for one artifact kind and resolved profile.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun artifact_path(manifest: BeamManifest, profile: BeamProfile, kind: ArtifactKind, output: Option<String>) -> Result<String, BeamError> {
+    match output {
+        Option:Some(value) => {
+            if path:is_absolute(value) {
+                return Result:Ok(value)
+            }
+            return path_join(manifest.root, value)
+        },
+        Option:None() => {},
+    }
+    var target_root = resolve_root_path(manifest.root, manifest.target_dir)?
+    var profile_root = path_join(target_root, profile.name)?
+    match kind {
+        ArtifactKind:Executable() => { return path_join(profile_root, manifest.name) },
+        ArtifactKind:Object() => {
+            match path:with_extension(path_join(profile_root, manifest.name)?, String:from("o")) {
+                Result:Ok(value) => { return Result:Ok(value) },
+                Result:Err(message) => { return Result:Err(join_error("path error: ", message)) },
+            }
+        },
+        ArtifactKind:LlvmIr() => {
+            match path:with_extension(path_join(profile_root, manifest.name)?, String:from("ll")) {
+                Result:Ok(value) => { return Result:Ok(value) },
+                Result:Err(message) => { return Result:Err(join_error("path error: ", message)) },
+            }
+        },
+    }
+}
+
+/// Creates the parent directory required for an artifact.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun ensure_artifact_parent(artifact: String) -> Result<(), BeamError> {
+    var parent = path_parent(artifact)?
+    match fs:mkdir_all(parent) {
+        Result:Ok() => { return Result:Ok() },
+        Result:Err(message) => { return Result:Err(join_error("cannot create artifact directory: ", message)) },
+    }
+}
+
+/// Returns `BEAM_GVC` when set, otherwise the `gvc` program name.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun compiler_program() -> String {
+    match env:get("BEAM_GVC") {
+        Option:Some(value) => {
+            if not value.is_empty() { return value }
+        },
+        Option:None() => {},
+    }
+    return String:from("gvc")
+}
+
+/// Adds one owned argument to a raw compiler command.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun command_add(&command: Command, value: String) -> Result<(), BeamError> {
+    match command.arg(value.str()) {
+        Result:Ok() => { return Result:Ok() },
+        Result:Err(_) => { return Result:Err(error("cannot construct compiler command")) },
+    }
+}
+
+/// Maps Beam's typed compiler action to the raw `gvc` action spelling.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun compiler_action_name(action: CompilerAction) -> String {
+    match action {
+        CompilerAction:Compile() => { return String:from("compile") },
+        CompilerAction:Check() => { return String:from("check") },
+    }
+}
+
+fun configure_compiler_for_source_impl(
+    action: CompilerAction,
+    source: String,
+    manifest: BeamManifest,
+    profile: BeamProfile,
+    options: BeamOptions,
+    include_dev: Bool,
+    output: Option<String>,
+    depfile: Option<String>,
+) -> Result<Command, BeamError> {
+    var command = Command:from_string(compiler_program())
+    command_add(command, compiler_action_name(action))?
+    command_add(command, source)?
+
+    // Output selection belongs to compilation. `gvc check` owns a fixed
+    // no-output mode, so Beam must not forward -c/--emit/-o to it.
+    match action {
+        CompilerAction:Compile() => {
+            match output {
+                Option:Some(path_value) => {
+                    command_add(command, String:from("-o"))?
+                    command_add(command, path_value)?
+                },
+                Option:None() => {},
+            }
+            match depfile {
+                Option:Some(path_value) => {
+                    command_add(command, String:from("--depfile"))?
+                    command_add(command, path_value)?
+                },
+                Option:None() => {},
+            }
+            match options.artifact {
+                ArtifactKind:Executable() => {},
+                ArtifactKind:Object() => { command_add(command, String:from("-c"))? },
+                ArtifactKind:LlvmIr() => {
+                    command_add(command, String:from("--emit"))?
+                    command_add(command, String:from("llvm-ir"))?
+                },
+            }
+        },
+        CompilerAction:Check() => {},
+    }
+
+    // Beam owns profile selection. The raw compiler receives one explicit
+    // optimization level; profile names never cross this process boundary.
+    // This keeps the command deterministic and makes cache keys unambiguous.
+    command_add(command, String:from("--opt-level"))?
+    command_add(command, string_from_i64(profile.opt_level))?
+    if profile.warnings_as_errors or options.warnings_as_errors {
+        command_add(command, String:from("--Werror"))?
+    }
+    if options.no_color {
+        command_add(command, String:from("--no-color"))?
+    }
+    if options.verbose {
+        command_add(command, String:from("--verbose"))?
+    }
+    match options.target {
+        Option:Some(target) => {
+            command_add(command, String:from("--target"))?
+            command_add(command, target)?
+        },
+        Option:None() => {
+            match manifest.target {
+                Option:Some(target) => {
+                    command_add(command, String:from("--target"))?
+                    command_add(command, target)?
+                },
+                Option:None() => {},
+            }
+        },
+    }
+    var imports = dependency_roots(manifest, include_dev)?
+    for index in 0..imports.len() {
+        command_add(command, String:from("-I"))?
+        command_add(command, imports.at(index))?
+    }
+    for index in 0..options.compiler_args.len() {
+        command_add(command, options.compiler_args.at(index))?
+    }
+    match command.current_dir(manifest.root.str()) {
+        Result:Ok() => {},
+        Result:Err(_) => { return Result:Err(error("cannot set compiler working directory")) },
+    }
+    return Result:Ok(command)
+}
+
+/// Constructs a raw compiler command without dependency metadata.
+pub fun configure_compiler_for_source(
+    action: CompilerAction,
+    source: String,
+    manifest: BeamManifest,
+    profile: BeamProfile,
+    options: BeamOptions,
+    include_dev: Bool,
+    output: Option<String>,
+) -> Result<Command, BeamError> {
+    return configure_compiler_for_source_impl(action, source, manifest, profile, options, include_dev, output, Option:None())
+}
+
+/// Constructs a compilation command that asks `gvc` for its canonical module
+/// graph. Only Beam's cache layer supplies this path; callers cannot smuggle a
+/// second depfile option through compiler arguments.
+pub fun configure_compiler_for_source_with_depfile(
+    action: CompilerAction,
+    source: String,
+    manifest: BeamManifest,
+    profile: BeamProfile,
+    options: BeamOptions,
+    include_dev: Bool,
+    output: Option<String>,
+    depfile: String,
+) -> Result<Command, BeamError> {
+    return configure_compiler_for_source_impl(action, source, manifest, profile, options, include_dev, output, Option:Some(depfile))
+}
+
+/// Constructs a raw compiler command for the manifest entry source.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun configure_compiler(
+    action: CompilerAction,
+    manifest: BeamManifest,
+    profile: BeamProfile,
+    options: BeamOptions,
+    include_dev: Bool,
+    output: Option<String>,
+) -> Result<Command, BeamError> {
+    var entry = resolve_root_path(manifest.root, manifest.entry)?
+    return configure_compiler_for_source(action, entry, manifest, profile, options, include_dev, output)
+}
+
+/// Runs a constructed process command and returns its exit status.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun run_command(command: Command, label[]: U8) -> Result<I32, BeamError> {
+    match command.status() {
+        Result:Err(_) => { return Result:Err(join_error(label, String:from(" could not start"))) },
+        Result:Ok(status) => { return Result:Ok(status.code()) },
+    }
+}

@@ -1,0 +1,19 @@
+# Beam build and cache output
+/build/
+/dist/
+/.beam-bootstrap/
+*.beam-cache
+*.d
+
+# Native crash and coverage output
+core
+core.*
+*.gcda
+*.gcno
+*.profraw
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+.DS_Store

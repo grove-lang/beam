@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 aktty
+// Beam -- compiler-resolved dependency cache
+//
+// Cache validity comes exclusively from the canonical graph written by
+// `gvc --depfile`. Beam never scans a workspace to guess imports, so large or
+// unrelated directories cannot affect cache behavior or build latency.
+
+use std:collections
+use std:env
+use std:fs
+use std:text.StringBuilder
+use root:core:model.*
+use root:core:error.*
+use root:manifest:loader.*
+use root:path:policy.*
+use root:toolchain:gvc.*
+
+fun cache_path(artifact: String, suffix[]: U8) -> Result<String, BeamError> {
+    match String:concat(artifact, String:from(suffix)) {
+        Result:Ok(value) => { return Result:Ok(value) },
+        Result:Err(message) => { return Result:Err(join_error("cannot allocate cache path: ", message)) },
+    }
+}
+
+/// Returns the canonical depfile path stored beside a compiled artifact.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun depfile_path(artifact: String) -> Result<String, BeamError> {
+    return cache_path(artifact, ".d")
+}
+
+fun state_path(artifact: String) -> Result<String, BeamError> {
+    return cache_path(artifact, ".beam-cache")
+}
+
+fun hex_value(byte: U8) -> Option<U8> {
+    if byte >= 48 and byte <= 57 { return Option:Some(byte - 48) }
+    if byte >= 97 and byte <= 102 { return Option:Some(byte - 97 + 10) }
+    if byte >= 65 and byte <= 70 { return Option:Some(byte - 65 + 10) }
+    return Option:None()
+}
+
+fun decode_path(encoded: String) -> Option<String> {
+    if encoded.len() % 2 != 0 { return Option:None() }
+    var output = String:empty()
+    match String:with_capacity(encoded.len() / 2) {
+        Result:Ok(value) => { output = value },
+        Result:Err(_) => { return Option:None() },
+    }
+    for index in 0..encoded.len() / 2 {
+        match hex_value(encoded.at(index * 2)) {
+            Option:None() => { return Option:None() },
+            Option:Some(high) => {
+                match hex_value(encoded.at(index * 2 + 1)) {
+                    Option:None() => { return Option:None() },
+                    Option:Some(low) => {
+                        match output.push((high << 4) | low) {
+                            Result:Ok() => {},
+                            Result:Err(_) => { return Option:None() },
+                        }
+                    },
+                }
+            },
+        }
+    }
+    return Option:Some(output)
+}
+
+/// Reads the `gvc-depfile-v1` format. Any malformed or missing record is a
+/// cache miss, never a build failure: the compiler remains the source of truth.
+pub fun read_dependencies(path_value: String) -> Option<Vec<String>> {
+    match fs:read_to_string(path_value) {
+        Result:Err(_) => { return Option:None() },
+        Result:Ok(text) => {
+            match text.split(String:from("\n")) {
+                Result:Err(_) => { return Option:None() },
+                Result:Ok(lines) => {
+                    if lines.len() == 0 or not lines.at(0).equals(String:from("gvc-depfile-v1")) {
+                        return Option:None()
+                    }
+                    var paths = Vec<String>:new()
+                    for index in 1..lines.len() {
+                        var line = lines.at(index)
+                        if line.is_empty() { continue }
+                        if not line.starts_with(String:from("path ")) {
+                            return Option:None()
+                        }
+                        match line.slice(5, line.len()) {
+                            Result:Err(_) => { return Option:None() },
+                            Result:Ok(encoded) => {
+                                match decode_path(encoded) {
+                                    Option:None() => { return Option:None() },
+                                    Option:Some(decoded) => {
+                                        match paths.push(decoded) {
+                                            Result:Ok() => {},
+                                            Result:Err(_) => { return Option:None() },
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                    if paths.is_empty() { return Option:None() }
+                    return Option:Some(paths)
+                },
+            }
+        },
+    }
+}
+
+fun append_text(&out: StringBuilder, value: String) -> Bool {
+    match out.append_str(value) {
+        Result:Ok() => { return true },
+        Result:Err(_) => { return false },
+    }
+}
+
+fun append_bytes(&out: StringBuilder, value[]: U8) -> Bool {
+    match out.append(value) {
+        Result:Ok() => { return true },
+        Result:Err(_) => { return false },
+    }
+}
+
+fun append_number(&out: StringBuilder, value: USize) -> Bool {
+    return append_text(out, (value as I64).to_string())
+}
+
+fun append_record(&out: StringBuilder, label[]: U8, value: String) -> Bool {
+    return append_bytes(out, label) and append_text(out, value) and append_bytes(out, "\n")
+}
+
+fun artifact_kind_name(kind: ArtifactKind) -> String {
+    match kind {
+        ArtifactKind:Executable() => { return String:from("exe") },
+        ArtifactKind:Object() => { return String:from("obj") },
+        ArtifactKind:LlvmIr() => { return String:from("llvm-ir") },
+    }
+}
+
+fun compiler_identity() -> Option<String> {
+    match env:resolve_program(compiler_program()) {
+        Option:None() => { return Option:None() },
+        Option:Some(program) => {
+            match fs:read_to_string(program) {
+                Result:Err(_) => { return Option:None() },
+                Result:Ok(bytes) => { return Option:Some((collections:hash_string(bytes) as I64).to_string()) },
+            }
+        },
+    }
+}
+
+fun fingerprint(
+    manifest: BeamManifest,
+    profile: BeamProfile,
+    options: BeamOptions,
+    include_dev: Bool,
+    artifact: String,
+    dependencies: Vec<String>,
+) -> Option<USize> {
+    match compiler_identity() {
+        Option:None() => { return Option:None() },
+        Option:Some(compiler) => {
+            var out = StringBuilder:new()
+            if not append_bytes(out, "beam-cache-v1\n") { return Option:None() }
+            if not append_record(out, "compiler=", compiler) { return Option:None() }
+            if not append_record(out, "artifact=", artifact) { return Option:None() }
+            if not append_record(out, "emit=", artifact_kind_name(options.artifact)) { return Option:None() }
+            if not append_record(out, "profile=", profile.name) { return Option:None() }
+            if not append_number(out, profile.opt_level as USize) or not append_bytes(out, "\n") { return Option:None() }
+            var dev = String:from("0")
+            if include_dev { dev = String:from("1") }
+            if not append_record(out, "dev=", dev) { return Option:None() }
+            if options.warnings_as_errors or profile.warnings_as_errors {
+                if not append_bytes(out, "werror=1\n") { return Option:None() }
+            } else if not append_bytes(out, "werror=0\n") { return Option:None() }
+            match options.target {
+                Option:Some(value) => { if not append_record(out, "target=", value) { return Option:None() } },
+                Option:None() => {
+                    match manifest.target {
+                        Option:Some(value) => { if not append_record(out, "target=", value) { return Option:None() } },
+                        Option:None() => { if not append_bytes(out, "target=\n") { return Option:None() } },
+                    }
+                },
+            }
+            match fs:read_to_string(manifest.path) {
+                Result:Err(_) => { return Option:None() },
+                Result:Ok(text) => {
+                    if not append_bytes(out, "manifest=") or not append_number(out, collections:hash_string(text)) or not append_bytes(out, "\n") { return Option:None() }
+                },
+            }
+            match dependency_roots(manifest, include_dev) {
+                Result:Err(_) => { return Option:None() },
+                Result:Ok(roots) => {
+                    for index in 0..roots.len() {
+                        if not append_record(out, "import=", roots.at(index)) { return Option:None() }
+                    }
+                },
+            }
+            for index in 0..options.compiler_args.len() {
+                if not append_record(out, "arg=", options.compiler_args.at(index)) { return Option:None() }
+            }
+            for index in 0..dependencies.len() {
+                var dependency = dependencies.at(index)
+                match fs:read_to_string(dependency) {
+                    Result:Err(_) => { return Option:None() },
+                    Result:Ok(text) => {
+                        if not append_record(out, "source=", dependency) { return Option:None() }
+                        if not append_bytes(out, "content=") or not append_number(out, collections:hash_string(text)) or not append_bytes(out, "\n") { return Option:None() }
+                    },
+                }
+            }
+            return Option:Some(collections:hash_string(out.finish()))
+        },
+    }
+}
+
+fun read_state(path_value: String) -> Option<USize> {
+    match fs:read_to_string(path_value) {
+        Result:Err(_) => { return Option:None() },
+        Result:Ok(text) => {
+            match text.split(String:from("\n")) {
+                Result:Err(_) => { return Option:None() },
+                Result:Ok(lines) => {
+                    if lines.len() != 3 or not lines.at(0).equals(String:from("beam-cache-v1")) { return Option:None() }
+                    var line = lines.at(1)
+                    if not line.starts_with(String:from("fingerprint ")) { return Option:None() }
+                    match line.slice(12, line.len()) {
+                        Result:Err(_) => { return Option:None() },
+                        Result:Ok(number) => {
+                            match number.parse_i64() {
+                                Result:Err(_) => { return Option:None() },
+                                Result:Ok(value) => {
+                                    if value < 0 { return Option:None() }
+                                    return Option:Some(value as USize)
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Checks whether an artifact and its dependency graph are still cache-valid.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun status(
+    manifest: BeamManifest,
+    profile: BeamProfile,
+    options: BeamOptions,
+    include_dev: Bool,
+    artifact: String,
+) -> CacheStatus {
+    if not fs:exists(artifact) { return CacheStatus:Stale() }
+    var depfile = String:empty()
+    var state = String:empty()
+    match depfile_path(artifact) { Result:Err(_) => { return CacheStatus:Disabled() }, Result:Ok(value) => { depfile = value } }
+    match state_path(artifact) { Result:Err(_) => { return CacheStatus:Disabled() }, Result:Ok(value) => { state = value } }
+    match read_dependencies(depfile) {
+        Option:None() => { return CacheStatus:Stale() },
+        Option:Some(dependencies) => {
+            match fingerprint(manifest, profile, options, include_dev, artifact, dependencies) {
+                Option:None() => { return CacheStatus:Disabled() },
+                Option:Some(current) => {
+                    match read_state(state) {
+                        Option:Some(previous) => {
+                            if previous == current { return CacheStatus:Fresh() }
+                            return CacheStatus:Stale()
+                        },
+                        Option:None() => { return CacheStatus:Stale() },
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Publishes cache state only after `gvc` has successfully created the
+/// artifact and its depfile. Failures are intentionally non-fatal: cache is an
+/// optimization, never part of compilation correctness.
+pub fun publish(
+    manifest: BeamManifest,
+    profile: BeamProfile,
+    options: BeamOptions,
+    include_dev: Bool,
+    artifact: String,
+) -> () {
+    var depfile = String:empty()
+    var state = String:empty()
+    match depfile_path(artifact) { Result:Err(_) => { return }, Result:Ok(value) => { depfile = value } }
+    match state_path(artifact) { Result:Err(_) => { return }, Result:Ok(value) => { state = value } }
+    match read_dependencies(depfile) {
+        Option:None() => { return },
+        Option:Some(dependencies) => {
+            match fingerprint(manifest, profile, options, include_dev, artifact, dependencies) {
+                Option:None() => { return },
+                Option:Some(value) => {
+                    var text = String:from("beam-cache-v1\nfingerprint ")
+                    match text.push_str((value as I64).to_string()) {
+                        Result:Err(_) => { return },
+                        Result:Ok() => {},
+                    }
+                    match text.push_str(String:from("\n")) {
+                        Result:Err(_) => { return },
+                        Result:Ok() => {},
+                    }
+                    fs:write_string_atomic(state, text)
+                },
+            }
+        },
+    }
+}

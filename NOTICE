@@ -1,0 +1,6 @@
+Beam
+Copyright 2026 aktty
+
+Licensed under the Apache License, Version 2.0.
+This distribution contains no vendored Grove compiler, standard library,
+runtime, toolchain pack, or LLVM source. Grove is an external build dependency.

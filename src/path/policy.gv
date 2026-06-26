@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 aktty
+// Beam -- lexical path policy
+//
+// Centralizes package-root path rules. Manifest-owned paths remain within a
+// package; dependency paths may use parent traversal but are normalized before
+// they enter graph resolution or cache identity.
+
+use std:path
+use root:core:model.*
+use root:core:error.*
+
+/// Reports whether a path names a Grove source file.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun is_grove_source(path_value: String) -> Bool {
+    return path:has_extension(path_value, String:from("gv"))
+}
+
+/// Normalizes a path and maps path failures to Beam diagnostics.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun path_normalize(value: String) -> Result<String, BeamError> {
+    match path:normalize(value) {
+        Result:Ok(normalized) => { return Result:Ok(normalized) },
+        Result:Err(message) => { return Result:Err(join_error("path error: ", message)) },
+    }
+}
+
+/// Joins then normalizes two path components.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun path_join(left: String, right: String) -> Result<String, BeamError> {
+    match path:join(left, right) {
+        Result:Ok(value) => { return path_normalize(value) },
+        Result:Err(message) => { return Result:Err(join_error("path error: ", message)) },
+    }
+}
+
+/// Returns a normalized parent path.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun path_parent(value: String) -> Result<String, BeamError> {
+    match path:dirname(value) {
+        Result:Ok(parent) => { return Result:Ok(parent) },
+        Result:Err(message) => { return Result:Err(join_error("path error: ", message)) },
+    }
+}
+
+/// Returns the final path component.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun path_name(value: String) -> Result<String, BeamError> {
+    match path:basename(value) {
+        Result:Ok(name) => { return Result:Ok(name) },
+        Result:Err(message) => { return Result:Err(join_error("path error: ", message)) },
+    }
+}
+
+/// Rejects absolute or escaping paths owned by a manifest.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun ensure_relative_manifest_path(value: String, field[]: U8) -> Result<(), BeamError> {
+    if value.is_empty() {
+        return Result:Err(error("manifest path cannot be empty"))
+    }
+    if path:is_absolute(value) {
+        return Result:Err(join_error(field, String:from(" must be relative to the package root")))
+    }
+    var parts = value.split(String:from("/"))
+    match parts {
+        Result:Err(message) => { return Result:Err(join_error("path error: ", message)) },
+        Result:Ok(items) => {
+            for index in 0..items.len() {
+                if items.at(index).equals(String:from("..")) {
+                    return Result:Err(join_error(field, String:from(" cannot contain '..'")))
+                }
+            }
+        },
+    }
+    return Result:Ok()
+}
+
+/// Dependency paths are package-relative but may use `..` to address a
+/// sibling package. Roots are normalized before cycle detection and command
+/// construction, so lexical parent traversal cannot create duplicate graphs.
+
+/// Rejects invalid local dependency paths while allowing sibling traversal.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun ensure_relative_dependency_path(value: String) -> Result<(), BeamError> {
+    if value.is_empty() {
+        return Result:Err(error("dependency path cannot be empty"))
+    }
+    if path:is_absolute(value) {
+        return Result:Err(error("dependency path must be relative to the package root"))
+    }
+    return Result:Ok()
+}
+
+/// Resolves one manifest-owned relative path against a package root.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun resolve_root_path(root: String, relative: String) -> Result<String, BeamError> {
+    ensure_relative_manifest_path(relative, "manifest path")?
+    return path_join(root, relative)
+}
+
+/// Resolves one local dependency path against a package root.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun resolve_dependency_path(root: String, relative: String) -> Result<String, BeamError> {
+    ensure_relative_dependency_path(relative)?
+    return path_join(root, relative)
+}

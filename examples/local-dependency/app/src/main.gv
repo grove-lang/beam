@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 aktty
+
+use shared:message
+
+fun main() -> I32 {
+    println("{}", message:text())
+    return 0
+}

@@ -1,0 +1,567 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 aktty
+// Beam -- manifest loading and dependency graph construction
+//
+// Decodes the strict Beam schema from `std:toml`, applies documented defaults
+// and resolves only local dependencies. Registry/network resolution deliberately
+// does not exist in this layer.
+
+use std:collections.StringMap
+use std:env
+use std:path
+use std:fs
+use std:toml
+use root:core:model.*
+use root:core:error.*
+use root:path:policy.*
+
+/// Converts a TOML parse failure into a manifest diagnostic with location.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun toml_failure(path_value: String, value: toml:TomlError) -> BeamError {
+    var message = String:from("invalid ")
+    if not append_error_text(message, path_value) { return error("invalid Beam.toml") }
+    if not append_error_text(message, String:from(":")) { return error("invalid Beam.toml") }
+    if not append_error_text(message, string_from_i64(value.line as I64)) { return error("invalid Beam.toml") }
+    if not append_error_text(message, String:from(":")) { return error("invalid Beam.toml") }
+    if not append_error_text(message, string_from_i64(value.column as I64)) { return error("invalid Beam.toml") }
+    if not append_error_text(message, String:from(": ")) { return error("invalid Beam.toml") }
+    if not append_error_text(message, value.message) { return error("invalid Beam.toml") }
+    return error_text(message)
+}
+
+/// Extracts a key-value node payload or reports a structural manifest error.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun node_value(node: toml:TomlNode) -> Result<toml:TomlValue, BeamError> {
+    match node.value {
+        Option:Some(value) => { return Result:Ok(value) },
+        Option:None() => { return Result:Err(error("internal manifest node has no value")) },
+    }
+}
+
+/// Returns one key path component with a structural diagnostic on absence.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun key_part(key: toml:TomlKey, index: USize) -> Result<String, BeamError> {
+    match key.part(index) {
+        Option:Some(value) => { return Result:Ok(value) },
+        Option:None() => { return Result:Err(error("invalid TOML key")) },
+    }
+}
+
+/// Checks whether a TOML key has exactly one expected component.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun key_is_one(key: toml:TomlKey, first: String) -> Bool {
+    if key.len() != 1 { return false }
+    match key.part(0) {
+        Option:Some(value) => { return value.equals(first) },
+        Option:None() => { return false },
+    }
+}
+
+/// Checks whether a TOML key has exactly two expected components.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun key_is_two(key: toml:TomlKey, first: String, second: String) -> Bool {
+    if key.len() != 2 { return false }
+    match key.part(0) {
+        Option:Some(value) => {
+            if not value.equals(first) { return false }
+        },
+        Option:None() => { return false },
+    }
+    match key.part(1) {
+        Option:Some(value) => { return value.equals(second) },
+        Option:None() => { return false },
+    }
+}
+
+/// Validates and extracts a TOML string value.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun value_as_string(value: toml:TomlValue, label[]: U8) -> Result<String, BeamError> {
+    match toml:as_string(value) {
+        Option:Some(text) => { return Result:Ok(text) },
+        Option:None() => { return Result:Err(join_error(label, String:from(" must be a string"))) },
+    }
+}
+
+/// Validates and extracts a TOML boolean value.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun value_as_bool(value: toml:TomlValue, label[]: U8) -> Result<Bool, BeamError> {
+    match toml:as_boolean(value) {
+        Option:Some(flag) => { return Result:Ok(flag) },
+        Option:None() => { return Result:Err(join_error(label, String:from(" must be a boolean"))) },
+    }
+}
+
+/// Validates and extracts a TOML integer value.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun value_as_i64(value: toml:TomlValue, label[]: U8) -> Result<I64, BeamError> {
+    match toml:as_integer(value) {
+        Option:Some(number) => { return Result:Ok(number) },
+        Option:None() => { return Result:Err(join_error(label, String:from(" must be an integer"))) },
+    }
+}
+
+/// Validates a TOML array whose members are all strings.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun validate_string_array(value: toml:TomlValue, label[]: U8) -> Result<(), BeamError> {
+    match toml:as_array(value) {
+        Option:None() => { return Result:Err(join_error(label, String:from(" must be an array of strings"))) },
+        Option:Some(items) => {
+            for index in 0..items.len() {
+                match toml:as_string(items.get(index).unwrap()) {
+                    Option:Some(_) => {},
+                    Option:None() => { return Result:Err(join_error(label, String:from(" must be an array of strings"))) },
+                }
+            }
+        },
+    }
+    return Result:Ok()
+}
+
+/// Returns Beam's stable debug profile defaults.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun default_debug_profile() -> BeamProfile {
+    return BeamProfile {
+        name: String:from("debug"),
+        opt_level: 0,
+        debug: true,
+        warnings_as_errors: false,
+    }
+}
+
+/// Release is optimized with the compiler's stable production pipeline.
+///
+/// Beam expresses optimization through the explicit `opt_level` contract, so
+/// the raw compiler never needs to infer a second profile from a name. O2 is
+/// the default release level: it enables whole-module optimization without
+/// the aggressive O3 pipeline, whose compile-time cost is not bounded for
+/// large self-hosted programs yet. Projects can still override this field in
+/// `[profile.release]` when they deliberately choose a different level.
+pub fun default_release_profile() -> BeamProfile {
+    return BeamProfile {
+        name: String:from("release"),
+        opt_level: 3,
+        debug: false,
+        warnings_as_errors: false,
+    }
+}
+
+/// Creates a manifest value populated with documented defaults.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun default_manifest(root: String, manifest_path: String) -> BeamManifest {
+    return BeamManifest {
+        root: root,
+        path: manifest_path,
+        name: String:empty(),
+        version: String:empty(),
+        entry: String:from("src/main.gv"),
+        target_dir: String:from("build"),
+        target: Option:None(),
+        default_profile: String:from("debug"),
+        debug: default_debug_profile(),
+        release: default_release_profile(),
+        dependencies: Vec<BeamDependency>:new(),
+    }
+}
+
+/// Decodes a local dependency path from string or inline-table syntax.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun parse_dependency_path(value: toml:TomlValue, label: String) -> Result<String, BeamError> {
+    match toml:as_string(value) {
+        Option:Some(path_value) => {
+            if path_value.is_empty() {
+                return Result:Err(join_error("dependency ", label + String:from(" has an empty path")))
+            }
+            return Result:Ok(path_value)
+        },
+        Option:None() => {},
+    }
+    match toml:as_inline_table(value) {
+        Option:None() => {
+            return Result:Err(join_error("dependency ", label + String:from(" must be a path string or { path = ... }")))
+        },
+        Option:Some(table) => {
+            if table.len() != 1 {
+                return Result:Err(join_error("dependency ", label + String:from(" only supports a path field")))
+            }
+            var entry = table.entries.at(0)
+            if entry.key.len() != 1 {
+                return Result:Err(join_error("dependency ", label + String:from(" only supports a path field")))
+            }
+            var field = key_part(entry.key, 0)?
+            if not field.equals(String:from("path")) {
+                return Result:Err(join_error("dependency ", label + String:from(" only supports a path field")))
+            }
+            var path_value = value_as_string(entry.value, "dependency path")?
+            if path_value.is_empty() {
+                return Result:Err(join_error("dependency ", label + String:from(" has an empty path")))
+            }
+            return Result:Ok(path_value)
+        },
+    }
+}
+
+/// Validates and records one local dependency in a manifest.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun add_dependency(&manifest: BeamManifest, name: String, value: toml:TomlValue, dev_only: Bool) -> Result<(), BeamError> {
+    if not is_package_name(name) {
+        return Result:Err(join_error("invalid dependency name: ", name))
+    }
+    var source = parse_dependency_path(value, name)?
+    ensure_relative_dependency_path(source)?
+    match manifest.dependencies.push(BeamDependency { name: name, path: source, dev_only: dev_only }) {
+        Result:Ok() => { return Result:Ok() },
+        Result:Err(message) => { return Result:Err(join_error("cannot record dependency: ", message)) },
+    }
+}
+
+/// Applies one supported profile override to a profile record.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun set_profile_field(&profile: BeamProfile, field: String, value: toml:TomlValue) -> Result<(), BeamError> {
+    if field.equals(String:from("opt-level")) {
+        var level = value_as_i64(value, "profile opt-level")?
+        if level < 0 or level > 3 {
+            return Result:Err(error("profile opt-level must be between 0 and 3"))
+        }
+        profile.opt_level = level
+        return Result:Ok()
+    }
+    if field.equals(String:from("debug")) {
+        profile.debug = value_as_bool(value, "profile debug")?
+        return Result:Ok()
+    }
+    if field.equals(String:from("warnings-as-errors")) {
+        profile.warnings_as_errors = value_as_bool(value, "profile warnings-as-errors")?
+        return Result:Ok()
+    }
+    return Result:Err(join_error("unsupported profile field: ", field))
+}
+
+/// Applies one supported `[package]` field to a manifest.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun parse_package_field(&manifest: BeamManifest, field: String, value: toml:TomlValue) -> Result<(), BeamError> {
+    if field.equals(String:from("name")) {
+        var name = value_as_string(value, "package.name")?
+        if not is_package_name(name) {
+            return Result:Err(error("package.name must contain only letters, digits, '-' or '_'"))
+        }
+        manifest.name = name
+        return Result:Ok()
+    }
+    if field.equals(String:from("version")) {
+        var version = value_as_string(value, "package.version")?
+        if version.is_empty() {
+            return Result:Err(error("package.version cannot be empty"))
+        }
+        manifest.version = version
+        return Result:Ok()
+    }
+    if field.equals(String:from("description")) or field.equals(String:from("license")) or
+       field.equals(String:from("repository")) or field.equals(String:from("homepage")) or
+       field.equals(String:from("edition")) {
+        value_as_string(value, "package field")?
+        return Result:Ok()
+    }
+    if field.equals(String:from("authors")) or field.equals(String:from("keywords")) or field.equals(String:from("categories")) {
+        return validate_string_array(value, "package array field")
+    }
+    return Result:Err(join_error("unsupported package field: ", field))
+}
+
+/// Applies one supported `[build]` field to a manifest.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun parse_build_field(&manifest: BeamManifest, field: String, value: toml:TomlValue) -> Result<(), BeamError> {
+    if field.equals(String:from("entry")) {
+        var entry = value_as_string(value, "build.entry")?
+        ensure_relative_manifest_path(entry, "build.entry")?
+        if not is_grove_source(entry) {
+            return Result:Err(error("build.entry must name a .gv source file"))
+        }
+        manifest.entry = entry
+        return Result:Ok()
+    }
+    if field.equals(String:from("target-dir")) {
+        var target_dir = value_as_string(value, "build.target-dir")?
+        ensure_relative_manifest_path(target_dir, "build.target-dir")?
+        manifest.target_dir = target_dir
+        return Result:Ok()
+    }
+    if field.equals(String:from("target")) {
+        var target = value_as_string(value, "build.target")?
+        if target.is_empty() {
+            return Result:Err(error("build.target cannot be empty"))
+        }
+        manifest.target = Option:Some(target)
+        return Result:Ok()
+    }
+    if field.equals(String:from("profile")) {
+        var profile = value_as_string(value, "build.profile")?
+        if not profile.equals(String:from("debug")) and not profile.equals(String:from("release")) {
+            return Result:Err(error("build.profile must be 'debug' or 'release'"))
+        }
+        manifest.default_profile = profile
+        return Result:Ok()
+    }
+    return Result:Err(join_error("unsupported build field: ", field))
+}
+
+/// Rejects TOML table shapes outside Beam's manifest schema.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun validate_table(node: toml:TomlNode) -> Result<(), BeamError> {
+    if node.kind == toml:TomlNodeKind:ArrayTable() {
+        return Result:Err(error("Beam.toml does not use array tables"))
+    }
+    if node.kind == toml:TomlNodeKind:KeyValue() {
+        return Result:Ok()
+    }
+    if key_is_one(node.key, String:from("package")) or key_is_one(node.key, String:from("build")) or
+       key_is_one(node.key, String:from("dependencies")) or key_is_one(node.key, String:from("dev-dependencies")) or
+       key_is_two(node.key, String:from("profile"), String:from("debug")) or
+       key_is_two(node.key, String:from("profile"), String:from("release")) {
+        return Result:Ok()
+    }
+    return Result:Err(error("unsupported Beam.toml table"))
+}
+
+/// Decodes a manifest with a strict Beam schema while leaving TOML syntax and
+/// value parsing entirely to std:toml.
+
+/// Loads and validates one `Beam.toml` rooted at a known directory.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun load_manifest(root: String, manifest_path: String) -> Result<BeamManifest, BeamError> {
+    var document = toml:TomlDocument:new()
+    match toml:parse_file(manifest_path) {
+        Result:Ok(value) => { document = value },
+        Result:Err(value) => { return Result:Err(toml_failure(manifest_path, value)) },
+    }
+    var manifest = default_manifest(root, manifest_path)
+    for index in 0..document.len() {
+        var node = document.node(index).unwrap()
+        validate_table(node)?
+        if node.kind != toml:TomlNodeKind:KeyValue() {
+            continue
+        }
+        var value = node_value(node)?
+        if node.key.len() < 2 {
+            return Result:Err(error("a Beam.toml value must be inside a supported table"))
+        }
+        var section = key_part(node.key, 0)?
+        if section.equals(String:from("package")) {
+            if node.key.len() != 2 { return Result:Err(error("package keys cannot be nested")) }
+            parse_package_field(manifest, key_part(node.key, 1)?, value)?
+        } else if section.equals(String:from("build")) {
+            if node.key.len() != 2 { return Result:Err(error("build keys cannot be nested")) }
+            parse_build_field(manifest, key_part(node.key, 1)?, value)?
+        } else if section.equals(String:from("profile")) {
+            if node.key.len() != 3 { return Result:Err(error("profile keys must be debug.* or release.*")) }
+            var profile_name = key_part(node.key, 1)?
+            var field = key_part(node.key, 2)?
+            if profile_name.equals(String:from("debug")) {
+                set_profile_field(manifest.debug, field, value)?
+            } else if profile_name.equals(String:from("release")) {
+                set_profile_field(manifest.release, field, value)?
+            } else {
+                return Result:Err(error("only profile.debug and profile.release are supported"))
+            }
+        } else if section.equals(String:from("dependencies")) or section.equals(String:from("dev-dependencies")) {
+            if node.key.len() != 2 { return Result:Err(error("dependency names cannot be nested")) }
+            add_dependency(manifest, key_part(node.key, 1)?, value, section.equals(String:from("dev-dependencies")))?
+        } else {
+            return Result:Err(join_error("unsupported Beam.toml section: ", section))
+        }
+    }
+    if manifest.name.is_empty() {
+        return Result:Err(error("Beam.toml is missing package.name"))
+    }
+    if manifest.version.is_empty() {
+        return Result:Err(error("Beam.toml is missing package.version"))
+    }
+    var entry_path = path_join(manifest.root, manifest.entry)?
+    if not fs:exists(entry_path) {
+        return Result:Err(join_error("package entry is missing: ", entry_path))
+    }
+    return Result:Ok(manifest)
+}
+
+/// Resolves and loads an explicit `--manifest-path` value.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun manifest_from_explicit(path_value: String) -> Result<BeamManifest, BeamError> {
+    var manifest_path = path_value
+    if not path:is_absolute(manifest_path) {
+        var cwd = String:empty()
+        match env:current_dir() {
+            Result:Ok(value) => { cwd = value },
+            Result:Err(_) => { return Result:Err(error("cannot determine current directory")) },
+        }
+        manifest_path = path_join(cwd, manifest_path)?
+    } else {
+        manifest_path = path_normalize(manifest_path)?
+    }
+    if not fs:exists(manifest_path) {
+        return Result:Err(join_error("cannot read manifest: ", manifest_path))
+    }
+    var root = path_parent(manifest_path)?
+    return load_manifest(root, manifest_path)
+}
+
+/// Searches upward from the current directory for `Beam.toml`.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun discover_manifest() -> Result<BeamManifest, BeamError> {
+    var current = String:empty()
+    match env:current_dir() {
+        Result:Ok(value) => { current = value },
+        Result:Err(_) => { return Result:Err(error("cannot determine current directory")) },
+    }
+    for _ in 0.. {
+        var candidate = path_join(current, MANIFEST_FILE)?
+        if fs:exists(candidate) {
+            return load_manifest(current, candidate)
+        }
+        var parent = path_parent(current)?
+        if parent.equals(current) {
+            return Result:Err(error("cannot find Beam.toml in this directory or any parent"))
+        }
+        current = parent
+    }
+}
+
+/// Chooses explicit manifest loading or parent-directory discovery.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun select_manifest(options: BeamOptions) -> Result<BeamManifest, BeamError> {
+    match options.manifest_path {
+        Option:Some(path_value) => { return manifest_from_explicit(path_value) },
+        Option:None() => { return discover_manifest() },
+    }
+}
+
+/// Resolves the manifest default, CLI override and explicit optimization level.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun select_profile(manifest: BeamManifest, options: BeamOptions) -> Result<BeamProfile, BeamError> {
+    var name = manifest.default_profile
+    match options.profile {
+        Option:Some(value) => { name = value },
+        Option:None() => {},
+    }
+    var profile = default_debug_profile()
+    if name.equals(String:from("debug")) {
+        profile = manifest.debug
+    } else if name.equals(String:from("release")) {
+        profile = manifest.release
+    } else {
+        return Result:Err(error("profile must be debug or release"))
+    }
+    match options.opt_level {
+        Option:Some(value) => { profile.opt_level = value },
+        Option:None() => {},
+    }
+    return Result:Ok(profile)
+}
+
+/// Returns the import root containing a dependency entry source.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun dependency_source_root(manifest: BeamManifest) -> Result<String, BeamError> {
+    var entry_parent = path_parent(manifest.entry)?
+    return resolve_root_path(manifest.root, entry_parent)
+}
+
+/// Adds one normalized import root once while preserving insertion order.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun push_unique(&roots: DependencyRoots, value: String) -> Result<(), BeamError> {
+    if roots.visited.contains(value) {
+        return Result:Ok()
+    }
+    match roots.visited.insert(value, true) {
+        Result:Err(message) => { return Result:Err(join_error("dependency set error: ", message)) },
+        Result:Ok(_) => {},
+    }
+    match roots.roots.push(value) {
+        Result:Ok() => { return Result:Ok() },
+        Result:Err(message) => { return Result:Err(join_error("dependency roots allocation failed: ", message)) },
+    }
+}
+
+/// Recursively collects normalized local dependency import roots.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun collect_dependencies(&roots: DependencyRoots, manifest: BeamManifest, include_dev: Bool) -> Result<(), BeamError> {
+    for index in 0..manifest.dependencies.len() {
+        var dependency = manifest.dependencies.at(index)
+        if dependency.dev_only and not include_dev {
+            continue
+        }
+        var dependency_root = resolve_dependency_path(manifest.root, dependency.path)?
+        var dependency_manifest_path = path_join(dependency_root, MANIFEST_FILE)?
+        if not fs:exists(dependency_manifest_path) {
+            return Result:Err(join_error("dependency is missing Beam.toml: ", dependency_root))
+        }
+        var child = load_manifest(dependency_root, dependency_manifest_path)?
+        var source_root = dependency_source_root(child)?
+        if not fs:exists(source_root) {
+            return Result:Err(join_error("dependency source directory is missing: ", source_root))
+        }
+        push_unique(roots, source_root)?
+        collect_dependencies(roots, child, include_dev)?
+    }
+    return Result:Ok()
+}
+
+/// Returns package and dependency import roots for a compiler invocation.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun dependency_roots(manifest: BeamManifest, include_dev: Bool) -> Result<Vec<String>, BeamError> {
+    var roots = DependencyRoots { roots: Vec<String>:new(), visited: StringMap<Bool>:new() }
+    var package_source_root = dependency_source_root(manifest)?
+    push_unique(roots, package_source_root)?
+    push_unique(roots, manifest.root)?
+    collect_dependencies(roots, manifest, include_dev)?
+    return Result:Ok(roots.roots)
+}

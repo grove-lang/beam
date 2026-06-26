@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 aktty
+// Beam -- executable entrypoint
+//
+// This file intentionally stays small. The public command-line boundary is
+// implemented in `cli:app`; keeping this entrypoint free of policy makes the
+// self-hosting bootstrap and an installed executable use exactly the same path.
+
+use root:cli:app
+
+fun main() -> I32 {
+    return app:run()
+}

@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 aktty
+// Beam -- terminal status presentation
+//
+// Cargo-inspired, action-oriented status lines. This module owns ANSI and quiet
+// mode policy only; package and compiler modules never embed terminal details.
+
+use std:time
+use root:core:model.*
+
+@[warn(unused)]
+fun write_label(options: BeamOptions, label[]: U8) -> () {
+    print("   ")
+    if not options.no_color {
+        print("\x1b[1;32m")
+    }
+    print("{}", String:from(label))
+    if not options.no_color {
+        print("\x1b[0m")
+    }
+}
+
+@[warn(unused)]
+/// Starts a status timer unless quiet mode suppresses presentation.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun begin(options: BeamOptions) -> Option<time:Instant> {
+    if options.silent {
+        return Option:None()
+    }
+    match time:Instant:now() {
+        Result:Ok(value) => { return Option:Some(value) },
+        Result:Err(_) => { return Option:None() },
+    }
+}
+
+@[warn(unused)]
+/// Prints one status line unless quiet mode suppresses presentation.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun line(options: BeamOptions, label[]: U8, detail: String) -> () {
+    if options.silent {
+        return
+    }
+    write_label(options, label)
+    println(" {}", detail)
+}
+
+@[warn(unused)]
+/// Prints a package-scoped status line unless quiet mode suppresses presentation.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun package(options: BeamOptions, label[]: U8, manifest: BeamManifest) -> () {
+    if options.silent {
+        return
+    }
+    write_label(options, label)
+    println(" {} v{} ({})", manifest.name, manifest.version, manifest.root)
+}
+
+@[warn(unused)]
+fun profile_description(profile: BeamProfile) -> String {
+    if profile.debug {
+        return String:from("unoptimized + debuginfo")
+    }
+    if profile.opt_level == 0 {
+        return String:from("unoptimized")
+    }
+    return String:from("optimized")
+}
+
+@[warn(unused)]
+/// Prints a completed profile summary and elapsed time.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun finished(options: BeamOptions, profile: BeamProfile, started: Option<time:Instant>) -> () {
+    if options.silent {
+        return
+    }
+    write_label(options, "Finished")
+    print(" `{}` profile [{}] target(s)", profile.name, profile_description(profile))
+    match started {
+        Option:Some(mark) => {
+            match mark.elapsed() {
+                Result:Ok(elapsed) => { println(" in {}ms", elapsed.as_millis()) },
+                Result:Err(_) => { println("") },
+            }
+        },
+        Option:None() => { println("") },
+    }
+}
+
+@[warn(unused)]
+/// Prints a color-aware aggregate test result.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun test_summary(options: BeamOptions, summary: TestSummary) -> () {
+    if options.silent {
+        return
+    }
+    if summary.failed == 0 {
+        print("\n")
+        if not options.no_color { print("\x1b[1;32m") }
+        print("test result: ok")
+        if not options.no_color { print("\x1b[0m") }
+        print(". {} passed", summary.passed)
+    } else {
+        print("\n")
+        if not options.no_color { print("\x1b[1;31m") }
+        print("test result: FAILED")
+        if not options.no_color { print("\x1b[0m") }
+        print(". {} passed, {} failed", summary.passed, summary.failed)
+    }
+    if summary.skipped != 0 {
+        print(", {} skipped", summary.skipped)
+    }
+    println("")
+}

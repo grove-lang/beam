@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 aktty
+
+/// Returns a message exported by the local dependency example.
+pub fun text() -> String {
+    return str("Hello from a local dependency")
+}

@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 aktty
+// Beam -- project scaffolding
+//
+// Creates the smallest valid Beam package and manifest. Generated defaults are
+// intentionally omitted from `Beam.toml`, because Beam supplies them as stable
+// policy rather than requiring boilerplate in every repository.
+
+use std:env
+use std:path
+use std:fs
+use std:text.StringBuilder
+use root:core:model.*
+use root:core:error.*
+use root:path:policy.*
+use root:ui:status.*
+
+/// Appends fixed UTF-8 text while preserving Beam allocation diagnostics.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun builder_append(&out: StringBuilder, text[]: U8) -> Result<(), BeamError> {
+    match out.append(text) {
+        Result:Ok() => { return Result:Ok() },
+        Result:Err(message) => { return Result:Err(join_error("cannot allocate starter manifest: ", message)) },
+    }
+}
+
+/// Appends owned text while preserving Beam allocation diagnostics.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun builder_append_str(&out: StringBuilder, text: String) -> Result<(), BeamError> {
+    match out.append_str(text) {
+        Result:Ok() => { return Result:Ok() },
+        Result:Err(message) => { return Result:Err(join_error("cannot allocate starter manifest: ", message)) },
+    }
+}
+
+/// Builds the minimal valid `Beam.toml` for a new package.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun starter_manifest(name: String) -> Result<String, BeamError> {
+    var out = StringBuilder:new()
+    builder_append(out, "[package]\nname = \"")?
+    builder_append_str(out, name)?
+    builder_append(out, "\"\nversion = \"0.1.0\"\n")?
+    return Result:Ok(out.finish())
+}
+
+/// Writes a new manifest only when no manifest already exists.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun write_new_manifest(root: String, name: String) -> Result<String, BeamError> {
+    var manifest_path = path_join(root, MANIFEST_FILE)?
+    if fs:exists(manifest_path) {
+        return Result:Err(join_error("already exists: ", manifest_path))
+    }
+    var text = starter_manifest(name)?
+    match fs:write_string_to(manifest_path, text) {
+        Result:Ok() => { return Result:Ok(manifest_path) },
+        Result:Err(message) => { return Result:Err(join_error("cannot write Beam.toml: ", message)) },
+    }
+}
+
+@[warn(unused)]
+/// Creates a package root with source, test and minimal manifest files.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun create_package(root: String, name: String, options: BeamOptions) -> Result<I32, BeamError> {
+    if not is_package_name(name) {
+        return Result:Err(error("package name must contain only letters, digits, '-' or '_'"))
+    }
+    var manifest_path = path_join(root, MANIFEST_FILE)?
+    var source_dir = path_join(root, String:from("src"))?
+    var tests_dir = path_join(root, String:from("tests"))?
+    if fs:exists(manifest_path) or fs:exists(source_dir) or fs:exists(tests_dir) {
+        return Result:Err(error("package destination already contains Beam.toml, src/ or tests/"))
+    }
+    match fs:mkdir_all(source_dir) {
+        Result:Ok() => {},
+        Result:Err(message) => { return Result:Err(join_error("cannot create src directory: ", message)) },
+    }
+    match fs:mkdir_all(tests_dir) {
+        Result:Ok() => {},
+        Result:Err(message) => { return Result:Err(join_error("cannot create tests directory: ", message)) },
+    }
+    write_new_manifest(root, name)?
+    var main_path = path_join(source_dir, String:from("main.gv"))?
+    match fs:write_string_to(main_path, String:from("fun main() {\n    println(\"Hello from Beam!\")\n}\n")) {
+        Result:Ok() => {},
+        Result:Err(message) => { return Result:Err(join_error("cannot write main source: ", message)) },
+    }
+    line(options, "Creating", root)
+    return Result:Ok(0)
+}
+
+@[warn(unused)]
+/// Creates only a manifest in an existing directory.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun initialize_manifest(root: String, name: String, options: BeamOptions) -> Result<I32, BeamError> {
+    if not is_package_name(name) {
+        return Result:Err(error("package name must contain only letters, digits, '-' or '_'"))
+    }
+    var manifest_path = write_new_manifest(root, name)?
+    line(options, "Creating", manifest_path)
+    return Result:Ok(0)
+}
+
+/// Returns the normalized current working directory.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun current_directory() -> Result<String, BeamError> {
+    match env:current_dir() {
+        Result:Ok(value) => { return path_normalize(value) },
+        Result:Err(_) => { return Result:Err(error("cannot determine current directory")) },
+    }
+}
+
+/// Implements `beam new` argument and destination policy.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun handle_new(options: BeamOptions) -> Result<I32, BeamError> {
+    if options.positionals.len() == 0 or options.positionals.len() > 2 {
+        return Result:Err(error("usage: beam new <name> [directory]"))
+    }
+    var requested = options.positionals.at(0)
+    if requested.equals(String:from(".")) {
+        if options.positionals.len() != 1 {
+            return Result:Err(error("beam new . does not accept a second destination"))
+        }
+        var root = current_directory()?
+        return create_package(root, path_name(root)?, options)
+    }
+    if not is_package_name(requested) {
+        return Result:Err(error("package name must contain only letters, digits, '-' or '_'"))
+    }
+    var destination = requested
+    if options.positionals.len() == 2 {
+        destination = options.positionals.at(1)
+    }
+    if not path:is_absolute(destination) {
+        destination = path_join(current_directory()?, destination)?
+    } else {
+        destination = path_normalize(destination)?
+    }
+    return create_package(destination, requested, options)
+}
+
+/// Implements `beam init` argument and destination policy.
+///
+/// This function is part of Beam's module contract and returns a
+/// diagnostic rather than silently changing package or compiler policy.
+pub fun handle_init(options: BeamOptions) -> Result<I32, BeamError> {
+    if options.positionals.len() > 1 {
+        return Result:Err(error("usage: beam init [directory]"))
+    }
+    var root = current_directory()?
+    if options.positionals.len() == 1 {
+        root = options.positionals.at(0)
+        if not path:is_absolute(root) {
+            root = path_join(current_directory()?, root)?
+        } else {
+            root = path_normalize(root)?
+        }
+    }
+    return initialize_manifest(root, path_name(root)?, options)
+}
